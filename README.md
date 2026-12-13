@@ -65,9 +65,14 @@ Add a server row to the DSH profile patch:
         serverName: dsh-bridge
         transport: stdio
         command: 'C:/path/to/dsh-bridge/.venv/Scripts/dsh-bridge.exe'
+        env:
+          DSH_BRIDGE_DB: 'C:/path/to/dsh-bridge/data/bridge.db'
         startupTimeoutMs: 30000
         toolLoading: on-demand
 ```
+
+DSH runs MCP servers in a sandbox that may make `~/.dsh` read-only. Point
+`DSH_BRIDGE_DB` at a writable workspace path; the bridge creates the file.
 
 Copy `skill/SKILL.md` to `~/.agents/skills/dsh-bridge/SKILL.md` so DSH agents
 know when and how to use the mailbox.
