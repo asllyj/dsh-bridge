@@ -1,5 +1,6 @@
 import http from 'node:http'
 import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
 
 export const name = 'dsh-bridge-executor'
 export const inject = ['agents', 'agentDefaultModel']
@@ -32,20 +33,14 @@ export async function apply(ctx, config) {
   const host = options.host ?? '127.0.0.1'
   const port = Number(options.port ?? 7802)
   const cwd = options.cwd ?? process.cwd()
-  const token = options.token ?? ''
+  let token = options.token ?? ''
+  if (!token && options.tokenFile) {
+    token = fs.readFileSync(options.tokenFile, 'utf8').trim()
+  }
   const handles = new Map()
 
   const server = http.createServer(async (req, res) => {
     try {
-      if (token) {
-        const header = req.headers['x-bridge-token']
-        const auth = req.headers.authorization
-        if (header !== token && auth !== `Bearer ${token}`) {
-          send(res, 401, { ok: false, error: 'unauthorized' })
-          return
-        }
-      }
-
       if (req.method === 'GET' && req.url === '/health') {
         send(res, 200, {
           ok: true,
@@ -54,6 +49,15 @@ export async function apply(ctx, config) {
           live_agents: ctx.agents.list().length,
         })
         return
+      }
+
+      if (token) {
+        const header = req.headers['x-bridge-token']
+        const auth = req.headers.authorization
+        if (header !== token && auth !== `Bearer ${token}`) {
+          send(res, 401, { ok: false, error: 'unauthorized' })
+          return
+        }
       }
 
       if (req.method === 'POST' && req.url === '/cancel') {

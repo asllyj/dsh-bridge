@@ -548,6 +548,13 @@ class BridgeStore:
         ).fetchall()
         return [self._job_dict(r) for r in rows]
 
+    def active_jobs(self) -> int:
+        row = self._db.execute(
+            "SELECT COUNT(*) AS n FROM jobs "
+            "WHERE status IN ('queued','running')"
+        ).fetchone()
+        return int(row["n"])
+
     def save_result(self, body: str) -> str:
         result_id = "res_" + uuid.uuid4().hex[:12]
         self._db.execute(

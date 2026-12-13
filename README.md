@@ -4,12 +4,12 @@ A small, local **MCP mailbox** that gives DeepSeek Harness sessions names and
 inboxes, so other agents can address them like peers instead of guessing at
 terminals or screens.
 
-> Status: **v0.3.0-alpha.2 — native executor + async jobs**. The bridge can use
-> a DSH Host plugin (`executor-plugin/`) for `bridge_spawn` / `bridge_ask`; the
-> plugin runs the ask through `ctx.agents` inside DSH, avoiding the external
-> `dsh` profile-write blocker. `bridge_ask_start` / `bridge_ask_result` /
-> `bridge_ask_cancel` provide async jobs and cancellation; only worker peers
-> are ask targets.
+> Status: **v0.3.0-alpha.3 — tokenized executor + serial queue**. The bridge
+> uses a DSH Host plugin (`executor-plugin/`) for `bridge_spawn` /
+> `bridge_ask`; the plugin runs the ask through `ctx.agents` inside DSH,
+> avoiding the external `dsh` profile-write blocker. Async jobs are serialized
+> through one worker; the executor can require a loopback token file; only
+> worker peers are ask targets.
 
 ## Why
 
@@ -103,6 +103,15 @@ after the request. `bridge_spawn` creates a session; `bridge_ask` continues it.
 This is the reliable push path on a DSH install where an external sidecar
 cannot write `~/.dsh`. If the variable is unset, the bridge falls back to the
 headless `dsh` path.
+
+The executor can require a local token. Write a token file (do not commit it),
+point the plugin's `tokenFile` at it, and point the bridge at the same file:
+
+```bash
+DSH_BRIDGE_EXECUTOR_TOKEN_FILE=D:/path/to/executor.token
+```
+
+`/ask` and `/cancel` then require `x-bridge-token` or a Bearer header.
 
 ## DSH integration
 
@@ -202,10 +211,11 @@ bridge marks non-terminal jobs `unknown`; it never auto-retries an ask whose
 external outcome is uncertain.
 
 `bridge_ask_start` returns immediately and runs the job in a background
-thread; poll `bridge_ask_result` every 2-5 seconds. `bridge_ask_cancel` sets
-`cancel_requested_at`, asks the executor to abort the live agent, and closes
-the original message. Only peers registered with `worker=true` (or created by
-`bridge_spawn`) are valid ask targets.
+queue; poll `bridge_ask_result` every 2-5 seconds. The queue runs one job at a
+time (limit 20) and returns `queue_full` when saturated. `bridge_ask_cancel`
+sets `cancel_requested_at`, asks the executor to abort the live agent, and
+closes the original message. Only peers registered with `worker=true` (or
+created by `bridge_spawn`) are valid ask targets.
 
 Structured error codes include `executor_unavailable`, `executor_not_ready`,
 `executor_auth_missing`, `timeout`, `no_final`, `output_too_large` and
@@ -226,20 +236,19 @@ full text is stored and the reply carries a `result_id` for `bridge_result`.
 
 ## Roadmap
 
-- v0.3.0-alpha.2 (done): worker authorization, async `ask_start` /
-  `ask_result` / `ask_cancel`, executor cancellation, job cleanup.
-- v0.3.0-alpha.3: executor token, formal plugin install, queue/crash
-  acceptance, Windows lifecycle.
+- v0.3.0-alpha.3 (done): executor token, single serial queue, queue limit,
+  formal plugin install.
+- v0.3.0: full Windows lifecycle/acceptance, crash drill, cleanup.
 - v0.3.0: DSH integration, lifecycle, Windows acceptance.
 
 ## 中文
 
 dsh-bridge 是一个本地 MCP 信箱：给 DSH 会话一个名字、职责和收件箱，让任何
-支持 MCP 的 agent 都能按名字找到它、给它留言。v0.3.0-alpha.2 加了 DSH 原生
-执行器插件和异步 job：`bridge_spawn` / `bridge_ask_start` 通过 `ctx.agents`
-在 DSH 宿主内运行，`bridge_ask_result` 轮询，`bridge_ask_cancel` 取消；
-只有 `worker=true` 的 peer 能作为 ask 目标。stdio / Streamable HTTP 传输都保留。
-它不做屏幕注入，也不替代 huddle。
+支持 MCP 的 agent 都能按名字找到它、给它留言。v0.3.0-alpha.3 加了 DSH 原生
+执行器插件、异步 job、串行队列和本地 token：`bridge_spawn` /
+`bridge_ask_start` 通过 `ctx.agents` 在 DSH 宿主内运行，`bridge_ask_result`
+轮询，`bridge_ask_cancel` 取消；只有 `worker=true` 的 peer 能作为 ask 目标。
+stdio / Streamable HTTP 传输都保留。它不做屏幕注入，也不替代 huddle。
 
 ## License
 

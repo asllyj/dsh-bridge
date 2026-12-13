@@ -6,3 +6,4 @@
         port: 7802
         cwd: 'D:/DeepSeek'
         token: ''
+        tokenFile: ''

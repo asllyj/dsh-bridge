@@ -1,5 +1,7 @@
 import json
 import os
+import pathlib
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +15,7 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length", "0"))
         raw = self.rfile.read(length) if length else b"{}"
         self.server.last_body = json.loads(raw)
+        self.server.last_token = self.headers.get("x-bridge-token")
         payload = json.dumps(self.server.payload).encode("utf-8")
         self.send_response(self.server.status)
         self.send_header("content-type", "application/json")
@@ -30,6 +33,7 @@ class ExecutorTest(unittest.TestCase):
         self.server.payload = {"ok": True, "text": "PONG", "session_id": "s1"}
         self.server.status = 200
         self.server.last_body = None
+        self.server.last_token = None
         self.thread = threading.Thread(
             target=self.server.serve_forever, daemon=True
         )
@@ -74,6 +78,23 @@ class ExecutorTest(unittest.TestCase):
         self.assertIn(
             result.error_code, {"executor_unavailable", "timeout"}
         )
+
+    def test_token_file(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_dir:
+            token_path = pathlib.Path(raw_dir) / "executor.token"
+            token_path.write_text("secret-token", encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {
+                    "DSH_BRIDGE_EXECUTOR_URL": self.url,
+                    "DSH_BRIDGE_EXECUTOR_TOKEN": "",
+                    "DSH_BRIDGE_EXECUTOR_TOKEN_FILE": str(token_path),
+                },
+                clear=False,
+            ):
+                result = run_executor("hello")
+        self.assertTrue(result.ok)
+        self.assertEqual(self.server.last_token, "secret-token")
 
 
 if __name__ == "__main__":

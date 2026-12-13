@@ -6,12 +6,26 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 
 def executor_url() -> str | None:
     value = os.environ.get("DSH_BRIDGE_EXECUTOR_URL", "").strip()
     return value or None
+
+
+def executor_token() -> str:
+    token = os.environ.get("DSH_BRIDGE_EXECUTOR_TOKEN", "").strip()
+    if token:
+        return token
+    path = os.environ.get("DSH_BRIDGE_EXECUTOR_TOKEN_FILE", "").strip()
+    if not path:
+        return ""
+    try:
+        return Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
 @dataclass
@@ -44,7 +58,7 @@ def run_executor(
     if session_id:
         payload["session_id"] = session_id
     headers = {"Content-Type": "application/json"}
-    token = os.environ.get("DSH_BRIDGE_EXECUTOR_TOKEN", "").strip()
+    token = executor_token()
     if token:
         headers["x-bridge-token"] = token
     data = json.dumps(payload).encode("utf-8")
@@ -113,7 +127,7 @@ def cancel_executor(session_id: str, timeout: int = 10) -> bool:
         return False
     url = base.rstrip("/") + "/cancel"
     headers = {"Content-Type": "application/json"}
-    token = os.environ.get("DSH_BRIDGE_EXECUTOR_TOKEN", "").strip()
+    token = executor_token()
     if token:
         headers["x-bridge-token"] = token
     request = urllib.request.Request(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import threading
 from typing import Any
 
@@ -15,6 +16,9 @@ PORT = int(os.environ.get("DSH_BRIDGE_PORT", "7801"))
 
 mcp = FastMCP("dsh-bridge", host=HOST, port=PORT)
 _store: BridgeStore | None = None
+_job_queue: queue.Queue = queue.Queue(maxsize=20)
+_job_worker_lock = threading.Lock()
+_job_worker_started = False
 
 
 def store() -> BridgeStore:
@@ -100,6 +104,28 @@ def _run_ask_job(
         return
     _text, reply_body, result_id = _prepare_reply(result)
     store().finish_job(job_id, reply_body, result_id)
+
+
+def _ensure_job_worker() -> None:
+    global _job_worker_started
+    with _job_worker_lock:
+        if _job_worker_started:
+            return
+        _job_worker_started = True
+        threading.Thread(
+            target=_job_worker,
+            name="dsh-bridge-job-worker",
+            daemon=True,
+        ).start()
+
+
+def _job_worker() -> None:
+    while True:
+        job_id, session_id, prompt, timeout = _job_queue.get()
+        try:
+            _run_ask_job(job_id, session_id, prompt, timeout)
+        finally:
+            _job_queue.task_done()
 
 
 @mcp.tool()
@@ -238,6 +264,14 @@ def bridge_ask(
     target, target_error = _target_peer(to_peer)
     if target_error:
         return target_error
+    active = store().active_jobs()
+    if active >= 20:
+        return {
+            "ok": False,
+            "error": "queue_full",
+            "active": active,
+            "limit": 20,
+        }
     timeout = max(5, min(int(timeout), 600))
     sent = store().send(
         from_peer,
@@ -338,13 +372,22 @@ def bridge_ask_start(
         f"[dsh-bridge] message {message_id} from {from_peer} via the MCP "
         f"mailbox.\n{body}\n\nReply with your final answer only."
     )
-    thread = threading.Thread(
-        target=_run_ask_job,
-        args=(job_id, target["session_id"], prompt, timeout),
-        name=f"dsh-bridge-{job_id}",
-        daemon=True,
-    )
-    thread.start()
+    try:
+        _job_queue.put_nowait(
+            (job_id, target["session_id"], prompt, timeout)
+        )
+    except queue.Full:
+        store().fail_job(
+            job_id, "failed", "queue_full", "job queue is full"
+        )
+        return {
+            "ok": False,
+            "error": "queue_full",
+            "message_id": message_id,
+            "job_id": job_id,
+            "limit": 20,
+        }
+    _ensure_job_worker()
     return {
         "ok": True,
         "message_id": message_id,

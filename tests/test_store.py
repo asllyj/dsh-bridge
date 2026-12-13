@@ -181,6 +181,22 @@ class BridgeStoreTest(unittest.TestCase):
         self.assertEqual(started["error"], "job_cancelled")
         self.assertEqual(started["job"]["status"], "cancelled")
 
+    def test_active_jobs(self) -> None:
+        self.assertEqual(self.store.active_jobs(), 0)
+        sent = self.store.send(
+            "alpha",
+            "beta",
+            "run this",
+            job_owner="alpha",
+            job_worker="beta",
+        )
+        job_id = sent["job"]["id"]
+        self.assertEqual(self.store.active_jobs(), 1)
+        self.store.start_job(job_id)
+        self.assertEqual(self.store.active_jobs(), 1)
+        self.store.finish_job(job_id, "done")
+        self.assertEqual(self.store.active_jobs(), 0)
+
     def test_unknown_peer(self) -> None:
         with self.assertRaises(BridgeError):
             self.store.send("alpha", "nobody", "hi")

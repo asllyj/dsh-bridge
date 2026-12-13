@@ -91,6 +91,8 @@ bridge_ask_cancel(job_id="job_...")
 
 Poll `bridge_ask_result` every 2-5 seconds. `bridge_ask_cancel` asks the
 executor to abort the live agent. Only `worker=true` peers are valid targets.
+The bridge runs one ask at a time; extra starts queue (limit 20) and return
+`queue_full` when saturated.
 
 Each ask records a job. Inspect it with:
 
