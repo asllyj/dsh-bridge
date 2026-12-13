@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import os
+import threading
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .executor import executor_url, run_executor
+from .executor import cancel_executor, executor_url, run_executor
 from .headless import run_headless
 from .store import MAX_BODY, NAME_RE, BridgeError, BridgeStore
 
@@ -30,6 +31,77 @@ def _call(fn, *args, **kwargs) -> Any:
         return {"ok": False, "error": str(exc)}
 
 
+def _target_peer(to_peer: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    peers = {p["name"]: p for p in store().peers()}
+    target = peers.get(to_peer)
+    if not target:
+        return None, {"ok": False, "error": f"unknown peer: {to_peer}"}
+    if not target.get("session_id"):
+        return None, {
+            "ok": False,
+            "error": (
+                f"peer {to_peer} has no session_id; use bridge_spawn or "
+                "bridge_register with session_id"
+            ),
+        }
+    if not target.get("worker"):
+        return None, {
+            "ok": False,
+            "error": f"peer {to_peer} is not an authorized worker",
+            "hint": "register with worker=true or use bridge_spawn",
+        }
+    return target, None
+
+
+def _prepare_reply(result) -> tuple[str, str, str | None]:
+    text = result.text.strip() or "(no text in final)"
+    result_id = None
+    reply_body = text
+    if len(text) > MAX_BODY:
+        result_id = store().save_result(text)
+        marker = f"\n\n[truncated; result_id={result_id}]"
+        reply_body = text[: MAX_BODY - len(marker)] + marker
+    return text, reply_body, result_id
+
+
+def _run_ask_job(
+    job_id: str,
+    session_id: str,
+    prompt: str,
+    timeout: int,
+) -> None:
+    started = store().start_job(job_id)
+    if not started.get("ok"):
+        return
+    if executor_url():
+        result = run_executor(
+            prompt, session_id=session_id, timeout=timeout
+        )
+    else:
+        result = run_headless(
+            prompt, session_id=session_id, timeout=timeout
+        )
+    if not result.ok:
+        if result.error_code == "timeout" and executor_url():
+            cancel_executor(session_id)
+        status = (
+            "timed_out" if result.error_code == "timeout" else "failed"
+        )
+        store().fail_job(
+            job_id,
+            status,
+            result.error_code or "executor_error",
+            result.error,
+        )
+        return
+    job = store().get_job(job_id)
+    if job.get("cancel_requested_at"):
+        store().cancel_job(job_id)
+        return
+    _text, reply_body, result_id = _prepare_reply(result)
+    store().finish_job(job_id, reply_body, result_id)
+
+
 @mcp.tool()
 def bridge_register(
     name: str,
@@ -37,6 +109,7 @@ def bridge_register(
     doing: str = "",
     kind: str = "dsh",
     session_id: str = "",
+    worker: bool = False,
 ) -> Any:
     """Register or update a peer.
 
@@ -45,8 +118,11 @@ def bridge_register(
     doing: one line about current work
     kind: dsh | mcp | other
     session_id: optional DSH session id
+    worker: authorize this peer as an ask target
     """
-    return _call(store().register, name, charter, doing, kind, session_id)
+    return _call(
+        store().register, name, charter, doing, kind, session_id, worker
+    )
 
 
 @mcp.tool()
@@ -129,7 +205,7 @@ def bridge_spawn(
         }
     try:
         peer = store().register(
-            name, charter, doing, "dsh", result.session_id
+            name, charter, doing, "dsh", result.session_id, worker=True
         )
     except BridgeError as exc:
         return {"ok": False, "error": str(exc)}
@@ -159,18 +235,9 @@ def bridge_ask(
     it as a reply, and returns it. If the target is busy or headless fails,
     the message stays pending and the error is returned.
     """
-    peers = {p["name"]: p for p in store().peers()}
-    target = peers.get(to_peer)
-    if not target:
-        return {"ok": False, "error": f"unknown peer: {to_peer}"}
-    if not target.get("session_id"):
-        return {
-            "ok": False,
-            "error": (
-                f"peer {to_peer} has no session_id; use bridge_spawn or "
-                "bridge_register with session_id"
-            ),
-        }
+    target, target_error = _target_peer(to_peer)
+    if target_error:
+        return target_error
     timeout = max(5, min(int(timeout), 600))
     sent = store().send(
         from_peer,
@@ -220,13 +287,7 @@ def bridge_ask(
             "queued": False,
             "duration_s": result.duration_s,
         }
-    reply_text = result.text.strip() or "(no text in final)"
-    result_id = None
-    reply_body = reply_text
-    if len(reply_text) > MAX_BODY:
-        result_id = store().save_result(reply_text)
-        marker = f"\n\n[truncated; result_id={result_id}]"
-        reply_body = reply_text[: MAX_BODY - len(marker)] + marker
+    reply_text, reply_body, result_id = _prepare_reply(result)
     reply = store().finish_job(job_id, reply_body, result_id)
     if not reply.get("ok"):
         return reply
@@ -241,6 +302,99 @@ def bridge_ask(
         "session_id": result.session_id,
         "usage": result.usage,
         "duration_s": result.duration_s,
+    }
+
+
+@mcp.tool()
+def bridge_ask_start(
+    from_peer: str,
+    to_peer: str,
+    body: str,
+    timeout: int = 180,
+    replace: bool = False,
+) -> Any:
+    """Start an ask as a background job and return a job_id immediately.
+
+    Poll bridge_ask_result(job_id) for status and the final reply. This avoids
+    the MCP tool-call timeout for long agent turns.
+    """
+    target, target_error = _target_peer(to_peer)
+    if target_error:
+        return target_error
+    timeout = max(5, min(int(timeout), 600))
+    sent = store().send(
+        from_peer,
+        to_peer,
+        body,
+        replace,
+        job_owner=from_peer,
+        job_worker=to_peer,
+    )
+    if not sent.get("ok"):
+        return sent
+    message_id = sent["message"]["id"]
+    job_id = sent["job"]["id"]
+    prompt = (
+        f"[dsh-bridge] message {message_id} from {from_peer} via the MCP "
+        f"mailbox.\n{body}\n\nReply with your final answer only."
+    )
+    thread = threading.Thread(
+        target=_run_ask_job,
+        args=(job_id, target["session_id"], prompt, timeout),
+        name=f"dsh-bridge-{job_id}",
+        daemon=True,
+    )
+    thread.start()
+    return {
+        "ok": True,
+        "message_id": message_id,
+        "job_id": job_id,
+        "job": sent.get("job"),
+        "status": "queued",
+    }
+
+
+@mcp.tool()
+def bridge_ask_result(job_id: str) -> Any:
+    """Read an async ask job and its reply, if it has succeeded."""
+    return _call(_ask_result, job_id)
+
+
+def _ask_result(job_id: str) -> dict[str, Any]:
+    job = store().get_job(job_id)
+    result: dict[str, Any] = {"ok": True, "job": job}
+    if job["status"] == "succeeded" and job.get("reply_message_id"):
+        message = store().get_message(job["reply_message_id"])
+        result["reply"] = message["body"]
+        result["reply_message"] = message
+    if job.get("result_id"):
+        result["result_id"] = job["result_id"]
+    return result
+
+
+@mcp.tool()
+def bridge_ask_cancel(job_id: str) -> Any:
+    """Request cancellation of a queued or running ask job."""
+    job = store().get_job(job_id)
+    if job["status"] in (
+        "succeeded",
+        "failed",
+        "timed_out",
+        "cancelled",
+        "unknown",
+    ):
+        return {"ok": True, "job": job, "already_terminal": True}
+    peers = {p["name"]: p for p in store().peers()}
+    worker = peers.get(job["worker"])
+    session_id = worker.get("session_id") if worker else ""
+    store().request_cancel(job_id)
+    executor_cancelled = False
+    if executor_url() and session_id:
+        executor_cancelled = cancel_executor(session_id)
+    return {
+        "ok": True,
+        "job": store().get_job(job_id),
+        "executor_cancelled": executor_cancelled,
     }
 
 

@@ -56,6 +56,23 @@ export async function apply(ctx, config) {
         return
       }
 
+      if (req.method === 'POST' && req.url === '/cancel') {
+        const body = await readBody(req)
+        const sessionId = typeof body.session_id === 'string' ? body.session_id : ''
+        if (!sessionId) {
+          send(res, 400, { ok: false, error: 'session_id is required' })
+          return
+        }
+        const agent = ctx.agents.get(sessionId)
+        if (!agent) {
+          send(res, 404, { ok: false, error: 'agent_not_live' })
+          return
+        }
+        agent.cancel({ kind: 'user' }, { keepInbox: true })
+        send(res, 200, { ok: true, session_id: sessionId })
+        return
+      }
+
       if (req.method !== 'POST' || req.url !== '/ask') {
         send(res, 404, { ok: false, error: 'not found' })
         return

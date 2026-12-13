@@ -105,3 +105,26 @@ def run_executor(
         stderr=(parsed.get("error") or "")[:2000],
         duration_s=round(time.time() - started, 2),
     )
+
+
+def cancel_executor(session_id: str, timeout: int = 10) -> bool:
+    base = executor_url()
+    if not base:
+        return False
+    url = base.rstrip("/") + "/cancel"
+    headers = {"Content-Type": "application/json"}
+    token = os.environ.get("DSH_BRIDGE_EXECUTOR_TOKEN", "").strip()
+    if token:
+        headers["x-bridge-token"] = token
+    request = urllib.request.Request(
+        url,
+        data=json.dumps({"session_id": session_id}).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+        return payload.get("ok") is True
+    except (OSError, ValueError):
+        return False

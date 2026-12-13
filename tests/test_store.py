@@ -137,6 +137,50 @@ class BridgeStoreTest(unittest.TestCase):
         ]
         self.assertEqual(len(replies), 1)
 
+    def test_worker_flag(self) -> None:
+        peer = self.store.register("gamma", worker=True)
+        self.assertTrue(peer["worker"])
+        listed = next(
+            p for p in self.store.peers() if p["name"] == "gamma"
+        )
+        self.assertTrue(listed["worker"])
+
+    def test_cancel_running_job(self) -> None:
+        sent = self.store.send(
+            "alpha",
+            "beta",
+            "run this",
+            job_owner="alpha",
+            job_worker="beta",
+        )
+        job_id = sent["job"]["id"]
+        self.store.start_job(job_id)
+        cancelled = self.store.request_cancel(job_id)
+        self.assertTrue(cancelled["ok"])
+        finished = self.store.finish_job(job_id, "should not be stored")
+        self.assertTrue(finished.get("cancelled"))
+        self.assertEqual(finished["job"]["status"], "cancelled")
+        self.assertIsNone(finished["job"]["reply_message_id"])
+        self.assertEqual(
+            self.store.inbox("beta", include_acked=True)[0]["status"],
+            "acked",
+        )
+
+    def test_cancel_before_start(self) -> None:
+        sent = self.store.send(
+            "alpha",
+            "beta",
+            "run this",
+            job_owner="alpha",
+            job_worker="beta",
+        )
+        job_id = sent["job"]["id"]
+        self.store.request_cancel(job_id)
+        started = self.store.start_job(job_id)
+        self.assertFalse(started["ok"])
+        self.assertEqual(started["error"], "job_cancelled")
+        self.assertEqual(started["job"]["status"], "cancelled")
+
     def test_unknown_peer(self) -> None:
         with self.assertRaises(BridgeError):
             self.store.send("alpha", "nobody", "hi")

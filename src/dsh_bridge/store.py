@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS peers (
   doing TEXT NOT NULL DEFAULT '',
   kind TEXT NOT NULL DEFAULT 'dsh',
   session_id TEXT NOT NULL DEFAULT '',
+  worker INTEGER NOT NULL DEFAULT 0,
   created_at REAL NOT NULL,
   last_seen REAL NOT NULL
 );
@@ -52,7 +53,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   reply_message_id TEXT,
   created_at REAL NOT NULL,
   started_at REAL,
-  finished_at REAL
+  finished_at REAL,
+  cancel_requested_at REAL
 );
 CREATE TABLE IF NOT EXISTS results (
   id TEXT PRIMARY KEY,
@@ -87,7 +89,27 @@ class BridgeStore:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA busy_timeout=10000")
         self._db.commit()
+        self._migrate()
         self.recovered_jobs = self._recover_jobs()
+
+    def _migrate(self) -> None:
+        peer_columns = {
+            row["name"]
+            for row in self._db.execute("PRAGMA table_info(peers)")
+        }
+        if "worker" not in peer_columns:
+            self._db.execute(
+                "ALTER TABLE peers ADD COLUMN worker INTEGER NOT NULL DEFAULT 0"
+            )
+        job_columns = {
+            row["name"]
+            for row in self._db.execute("PRAGMA table_info(jobs)")
+        }
+        if "cancel_requested_at" not in job_columns:
+            self._db.execute(
+                "ALTER TABLE jobs ADD COLUMN cancel_requested_at REAL"
+            )
+        self._db.commit()
 
     def _recover_jobs(self) -> int:
         """A restarted sidecar cannot prove a non-terminal job's outcome."""
@@ -132,6 +154,7 @@ class BridgeStore:
             "doing": row["doing"],
             "kind": row["kind"],
             "session_id": row["session_id"],
+            "worker": bool(row["worker"]),
             "last_seen": _iso(row["last_seen"]),
             "active": active,
         }
@@ -143,6 +166,7 @@ class BridgeStore:
         doing: str = "",
         kind: str = "dsh",
         session_id: str = "",
+        worker: bool = False,
     ) -> dict[str, Any]:
         if not isinstance(name, str) or not NAME_RE.match(name):
             raise BridgeError(
@@ -155,17 +179,18 @@ class BridgeStore:
         now = self._now()
         self._db.execute(
             """
-            INSERT INTO peers(name, charter, doing, kind, session_id,
+            INSERT INTO peers(name, charter, doing, kind, session_id, worker,
                               created_at, last_seen)
-            VALUES(?,?,?,?,?,?,?)
+            VALUES(?,?,?,?,?,?,?,?)
             ON CONFLICT(name) DO UPDATE SET
               charter=excluded.charter,
               doing=excluded.doing,
               kind=excluded.kind,
               session_id=excluded.session_id,
+              worker=excluded.worker,
               last_seen=excluded.last_seen
             """,
-            (name, charter, doing, kind, session_id, now, now),
+            (name, charter, doing, kind, session_id, int(worker), now, now),
         )
         self._db.commit()
         return self._peer_dict(self._peer(name))
@@ -311,7 +336,66 @@ class BridgeStore:
             "created_at": _iso(row["created_at"]),
             "started_at": _iso(row["started_at"]),
             "finished_at": _iso(row["finished_at"]),
+            "cancel_requested_at": _iso(row["cancel_requested_at"]),
         }
+
+    def get_job(self, job_id: str) -> dict[str, Any]:
+        return self._job_dict(self._job(job_id))
+
+    def request_cancel(self, job_id: str) -> dict[str, Any]:
+        job = self._job(job_id)
+        if job["status"] in (
+            "succeeded",
+            "failed",
+            "timed_out",
+            "cancelled",
+            "unknown",
+        ):
+            return {"ok": True, "job": self._job_dict(job)}
+        self._db.execute(
+            "UPDATE jobs SET cancel_requested_at=? WHERE id=?",
+            (self._now(), job_id),
+        )
+        self._db.commit()
+        return {"ok": True, "job": self._job_dict(self._job(job_id))}
+
+    def cancel_job(
+        self, job_id: str, detail: str = "cancelled"
+    ) -> dict[str, Any]:
+        job = self._job(job_id)
+        if job["status"] in (
+            "succeeded",
+            "failed",
+            "timed_out",
+            "cancelled",
+            "unknown",
+        ):
+            return {"ok": True, "job": self._job_dict(job)}
+        now = self._now()
+        with self._db:
+            self._db.execute(
+                """
+                UPDATE jobs
+                SET status='cancelled', error_code='cancelled',
+                    error_detail=?, finished_at=?
+                WHERE id=?
+                """,
+                (detail[-2000:], now, job_id),
+            )
+            self._db.execute(
+                "UPDATE messages SET status='acked', acked_at=? "
+                "WHERE id=? AND status IN ('pending','delivered')",
+                (now, job["message_id"]),
+            )
+        return {"ok": True, "job": self._job_dict(self._job(job_id))}
+
+    def get_message(self, message_id: str) -> dict[str, Any]:
+        row = self._db.execute(
+            "SELECT * FROM messages WHERE id=?", (message_id,)
+        ).fetchone()
+        if not row:
+            raise BridgeError(f"unknown message: {message_id}")
+        return self._msg_dict(row)
 
     def start_job(self, job_id: str) -> dict[str, Any]:
         row = self._job(job_id)
@@ -320,6 +404,13 @@ class BridgeStore:
                 "ok": False,
                 "error": "job_not_queued",
                 "job": self._job_dict(row),
+            }
+        if row["cancel_requested_at"]:
+            cancelled = self.cancel_job(job_id)
+            return {
+                "ok": False,
+                "error": "job_cancelled",
+                "job": cancelled["job"],
             }
         self._db.execute(
             "UPDATE jobs SET status='running', started_at=? "
@@ -347,6 +438,12 @@ class BridgeStore:
                 "job": self._job_dict(job),
                 "message": self._msg_dict(existing) if existing else None,
             }
+        if job["cancel_requested_at"] and job["status"] in (
+            "queued",
+            "running",
+        ):
+            cancelled = self.cancel_job(job_id)
+            return {"ok": True, "cancelled": True, **cancelled}
         if job["status"] not in ("queued", "running"):
             return {
                 "ok": False,
@@ -423,8 +520,16 @@ class BridgeStore:
         if status not in ("failed", "timed_out", "unknown"):
             raise BridgeError("invalid job failure status")
         job = self._job(job_id)
-        if job["status"] in ("succeeded", "failed", "timed_out", "unknown"):
+        if job["status"] in (
+            "succeeded",
+            "failed",
+            "timed_out",
+            "cancelled",
+            "unknown",
+        ):
             return {"ok": True, "job": self._job_dict(job)}
+        if job["cancel_requested_at"]:
+            return self.cancel_job(job_id)
         self._db.execute(
             """
             UPDATE jobs

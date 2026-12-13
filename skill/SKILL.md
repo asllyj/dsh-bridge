@@ -19,11 +19,14 @@ bridge_register(
   charter="Owns the login service and its database",
   doing="debugging a 401",
   kind="dsh",
-  session_id="<your DSH session id>"
+  session_id="<your DSH session id>",
+  worker=false
 )
 ```
 
 Use a name that describes the responsibility, not the model or the window.
+Only peers registered with `worker=true` can be ask targets; `bridge_spawn`
+sets that automatically.
 
 ## Check your inbox
 
@@ -76,6 +79,18 @@ bridge_ask(from_peer="api-auth", to_peer="worker",
 If it returns a headless or sandbox error, the message stays pending; use the
 target's `bridge_inbox` when it runs, or retry after the bridge is moved
 outside DSH's MCP sandbox.
+
+For a long turn, use the async form so the MCP call does not time out:
+
+```text
+bridge_ask_start(from_peer="api-auth", to_peer="worker",
+                 body="Review the diff and reply with PASS or FAIL.")
+bridge_ask_result(job_id="job_...")
+bridge_ask_cancel(job_id="job_...")
+```
+
+Poll `bridge_ask_result` every 2-5 seconds. `bridge_ask_cancel` asks the
+executor to abort the live agent. Only `worker=true` peers are valid targets.
 
 Each ask records a job. Inspect it with:
 
