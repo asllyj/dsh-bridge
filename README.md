@@ -4,11 +4,11 @@ A small, local **MCP mailbox** that gives DeepSeek Harness sessions names and
 inboxes, so other agents can address them like peers instead of guessing at
 terminals or screens.
 
-> Status: **M2.1 — mailbox + headless push + job state**. `bridge_ask` delivers
-> into a DSH session with `dsh --profile headless --session-id`, records a
-> persistent job, and returns the final answer. If DSH's MCP sandbox blocks
-> the child from writing `~/.dsh`, run the bridge outside DSH or use the
-> mailbox.
+> Status: **M2.2 — mailbox + headless push + Streamable HTTP**. The bridge can
+> run over stdio or Streamable HTTP; DSH connects to the latter at
+> `http://127.0.0.1:7801/mcp`. Phase A found that an external sidecar still
+> cannot spawn `dsh` headless on this install (profile write EPERM), so the
+> mailbox is the reliable path until a DSH-native executor lands.
 
 ## Why
 
@@ -61,6 +61,30 @@ Headless push uses these environment variables:
 - `DSH_BRIDGE_PROFILE` — DSH profile for headless runs (default: `headless`);
 - `DSH_BRIDGE_PATCH` — patch overlay for headless. Use
   `config/headless-account.yml` to enable the stored DeepSeek account.
+
+### Streamable HTTP
+
+```bash
+DSH_BRIDGE_TRANSPORT=streamable-http DSH_BRIDGE_PORT=7801 dsh-bridge
+```
+
+DSH can connect to it with a server row:
+
+```yaml
+- insert:
+    - id: mcp-server-dsh-bridge-http
+      name: '@deepseek-ai/dsh-mcp-manager/server'
+      config:
+        serverName: dsh-bridge
+        transport: streamable-http
+        url: 'http://127.0.0.1:7801/mcp'
+        startupTimeoutMs: 30000
+        toolLoading: on-demand
+```
+
+DSH's MCP client supports `stdio` and `streamable-http`; no shim is needed.
+The server binds loopback only by default. A local token/Origin policy is
+planned before this is treated as a long-running service.
 
 ## DSH integration
 
@@ -168,19 +192,20 @@ full text is stored and the reply carries a `result_id` for `bridge_result`.
 
 ## Roadmap
 
-- M2.1 (done): job state, structured errors, idempotent replies, long-result
-  retrieval.
-- v0.3.0-alpha: authorized fixed workers, async `ask_start` / `ask_result` /
-  `ask_cancel`, crash recovery.
+- M2.2 (done): Streamable HTTP transport; Phase A verified DSH connects and
+  calls tools over it.
+- v0.3.0-alpha: DSH-native executor (plugin or host session API), authorized
+  fixed workers, async `ask_start` / `ask_result` / `ask_cancel`, crash
+  recovery.
 - v0.3.0: DSH integration, lifecycle, Windows acceptance.
 
 ## 中文
 
 dsh-bridge 是一个本地 MCP 信箱：给 DSH 会话一个名字、职责和收件箱，让任何
-支持 MCP 的 agent 都能按名字找到它、给它留言。M2.1 还支持用 headless 把消息
-推进 DSH 会话并取回最终回答；每次 ask 会记录 job 状态，重启后未完成的 job
-标记为 unknown，不自动重投。如果 DSH 的 MCP 沙箱挡住宿主写入，走信箱模式。
-它不做屏幕注入，也不替代 huddle。
+支持 MCP 的 agent 都能按名字找到它、给它留言。M2.2 支持 stdio 和 Streamable
+HTTP 两种传输，DSH 可直接连 `http://127.0.0.1:7801/mcp`。Phase A 发现外部
+sidecar 仍不能在本机 spawn headless（profile 写入 EPERM），所以 headless
+推送要等 DSH 原生执行器；信箱模式不受影响。它不做屏幕注入，也不替代 huddle。
 
 ## License
 

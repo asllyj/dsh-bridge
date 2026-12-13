@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -7,7 +8,10 @@ from mcp.server.fastmcp import FastMCP
 from .headless import run_headless
 from .store import MAX_BODY, NAME_RE, BridgeError, BridgeStore
 
-mcp = FastMCP("dsh-bridge")
+HOST = os.environ.get("DSH_BRIDGE_HOST", "127.0.0.1")
+PORT = int(os.environ.get("DSH_BRIDGE_PORT", "7801"))
+
+mcp = FastMCP("dsh-bridge", host=HOST, port=PORT)
 _store: BridgeStore | None = None
 
 
@@ -244,7 +248,19 @@ def bridge_result(result_id: str) -> Any:
 
 
 def main() -> None:
-    mcp.run()
+    transport = os.environ.get(
+        "DSH_BRIDGE_TRANSPORT", "stdio"
+    ).strip().lower()
+    if transport in ("http", "streamable_http"):
+        transport = "streamable-http"
+    if transport == "streamable-http":
+        mcp.run(transport="streamable-http")
+    elif transport == "sse":
+        mcp.run(transport="sse")
+    elif transport == "stdio":
+        mcp.run()
+    else:
+        raise SystemExit(f"unknown DSH_BRIDGE_TRANSPORT: {transport}")
 
 
 if __name__ == "__main__":

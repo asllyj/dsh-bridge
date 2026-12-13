@@ -1,3 +1,3 @@
 """dsh-bridge: a small MCP mailbox for DeepSeek Harness sessions."""
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
