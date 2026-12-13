@@ -4,9 +4,9 @@ A small, local **MCP mailbox** that gives DeepSeek Harness sessions names and
 inboxes, so other agents can address them like peers instead of guessing at
 terminals or screens.
 
-> Status: **M2 — mailbox + headless push**. `bridge_ask` delivers into a DSH
-> session with `dsh --profile headless --session-id` and returns the final
-> answer. The push needs a working headless DSH; if DSH's MCP sandbox blocks
+> Status: **M2.1 — mailbox + headless push + job state**. `bridge_ask` delivers
+> into a DSH session with `dsh --profile headless --session-id`, records a
+> persistent job, and returns the final answer. If DSH's MCP sandbox blocks
 > the child from writing `~/.dsh`, run the bridge outside DSH or use the
 > mailbox.
 
@@ -118,6 +118,10 @@ bridge_spawn(name="worker", charter="Review worker", prompt="Reply with READY.")
 # push a message into that session and get the final answer
 bridge_ask(from_peer="api-auth", to_peer="worker",
            body="Review the diff and reply with PASS or FAIL.")
+
+# inspect the job; fetch a long result if the reply was truncated
+bridge_jobs(limit=5)
+bridge_result(result_id="res_...")
 ```
 
 ## Protocol
@@ -130,11 +134,29 @@ bridge_ask(from_peer="api-auth", to_peer="worker",
 - `bridge_reply(peer, message_id, body)`
 - `bridge_spawn(name, charter, doing, prompt, timeout)`
 - `bridge_ask(from_peer, to_peer, body, timeout, replace=false)`
+- `bridge_jobs(limit=20)`
+- `bridge_result(result_id)`
 - `bridge_status()`
 
 One pending message per sender/peer. `bridge_send` returns `pending_exists`
 with the old message; `replace=true` supersedes it. Reading marks messages
 `delivered`; `ack` closes them.
+
+## Job and error semantics
+
+`bridge_ask` creates a job before running headless. Job states are `queued`,
+`running`, `succeeded`, `failed`, `timed_out` and `unknown`. A restarted
+bridge marks non-terminal jobs `unknown`; it never auto-retries an ask whose
+external outcome is uncertain.
+
+Structured error codes include `executor_unavailable`, `executor_not_ready`,
+`executor_auth_missing`, `timeout`, `no_final`, `output_too_large` and
+`executor_error`. `executor_not_ready` is usually DSH's MCP sandbox denying
+the headless child; run the bridge outside DSH.
+
+`replace=true` is refused while the old job is `queued` or `running`. A job
+produces at most one reply; if the model output exceeds the mailbox limit, the
+full text is stored and the reply carries a `result_id` for `bridge_result`.
 
 ## Security
 
@@ -146,16 +168,18 @@ with the old message; `replace=true` supersedes it. Reading marks messages
 
 ## Roadmap
 
-- M2 (done): headless push — `bridge_ask` delivers into a DSH session via
-  `dsh --profile headless --session-id` and returns the final answer.
-- M3: queue/retry and a delivery worker for busy sessions.
-- M3: optional DSH plugin packaging and a small web inspector.
+- M2.1 (done): job state, structured errors, idempotent replies, long-result
+  retrieval.
+- v0.3.0-alpha: authorized fixed workers, async `ask_start` / `ask_result` /
+  `ask_cancel`, crash recovery.
+- v0.3.0: DSH integration, lifecycle, Windows acceptance.
 
 ## 中文
 
 dsh-bridge 是一个本地 MCP 信箱：给 DSH 会话一个名字、职责和收件箱，让任何
-支持 MCP 的 agent 都能按名字找到它、给它留言。M2 还支持用 headless 把消息
-推进 DSH 会话并取回最终回答；如果 DSH 的 MCP 沙箱挡住宿主写入，走信箱模式。
+支持 MCP 的 agent 都能按名字找到它、给它留言。M2.1 还支持用 headless 把消息
+推进 DSH 会话并取回最终回答；每次 ask 会记录 job 状态，重启后未完成的 job
+标记为 unknown，不自动重投。如果 DSH 的 MCP 沙箱挡住宿主写入，走信箱模式。
 它不做屏幕注入，也不替代 huddle。
 
 ## License

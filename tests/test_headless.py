@@ -1,6 +1,11 @@
 import unittest
 
-from dsh_bridge.headless import build_command, parse_events
+from dsh_bridge.headless import (
+    build_command,
+    classify_error,
+    parse_events,
+    redact,
+)
 
 
 class HeadlessTest(unittest.TestCase):
@@ -50,6 +55,39 @@ class HeadlessTest(unittest.TestCase):
         parsed = parse_events('{"type":"session","sessionId":"s"}')
         self.assertFalse(parsed["ok"])
         self.assertEqual(parsed["error"], "no final event")
+
+    def test_classify_error(self) -> None:
+        self.assertEqual(
+            classify_error(
+                "MISSING_CREDENTIAL: no API key", 1, {"ok": False}
+            ),
+            "executor_auth_missing",
+        )
+        self.assertEqual(
+            classify_error("EPERM: access denied", 1, {"ok": False}),
+            "executor_not_ready",
+        )
+        self.assertEqual(
+            classify_error("", 1, {"ok": True, "error": ""}),
+            "executor_exit",
+        )
+        self.assertEqual(
+            classify_error(
+                "", 1, {"ok": False, "error": "no final event"}
+            ),
+            "no_final",
+        )
+        self.assertEqual(
+            classify_error("", 0, {"ok": False, "error": "boom"}),
+            "executor_error",
+        )
+
+    def test_redact_home(self) -> None:
+        from pathlib import Path
+
+        text = redact(str(Path.home()) + r"\secret.txt")
+        self.assertIn("~", text)
+        self.assertNotIn(str(Path.home()), text)
 
 
 if __name__ == "__main__":

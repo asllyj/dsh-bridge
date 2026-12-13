@@ -77,6 +77,23 @@ If it returns a headless or sandbox error, the message stays pending; use the
 target's `bridge_inbox` when it runs, or retry after the bridge is moved
 outside DSH's MCP sandbox.
 
+Each ask records a job. Inspect it with:
+
+```text
+bridge_jobs(limit=5)
+```
+
+Job states are `queued`, `running`, `succeeded`, `failed`, `timed_out` and
+`unknown`. Never auto-retry a job in `unknown`; its external outcome is not
+proven. `executor_not_ready` means the headless child was blocked (usually
+DSH's MCP sandbox); do not treat it as a worker failure.
+
+If a reply was truncated, fetch the full text:
+
+```text
+bridge_result(result_id="res_...")
+```
+
 ## Rules
 
 - Do not send secrets, tokens, passwords or private keys through the bridge.

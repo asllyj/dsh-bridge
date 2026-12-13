@@ -5,7 +5,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from .headless import run_headless
-from .store import NAME_RE, BridgeError, BridgeStore
+from .store import MAX_BODY, NAME_RE, BridgeError, BridgeStore
 
 mcp = FastMCP("dsh-bridge")
 _store: BridgeStore | None = None
@@ -85,7 +85,7 @@ def bridge_reply(peer: str, message_id: str, body: str) -> Any:
 
 @mcp.tool()
 def bridge_status() -> Any:
-    """Show the database path, peer count and message status counts."""
+    """Show database path, peer/message/job counts and recovered jobs."""
     return _call(store().status)
 
 
@@ -115,6 +115,7 @@ def bridge_spawn(
         return {
             "ok": False,
             "error": result.error,
+            "error_code": result.error_code,
             "stderr": result.stderr,
             "duration_s": result.duration_s,
         }
@@ -163,10 +164,21 @@ def bridge_ask(
             ),
         }
     timeout = max(5, min(int(timeout), 600))
-    sent = store().send(from_peer, to_peer, body, replace)
+    sent = store().send(
+        from_peer,
+        to_peer,
+        body,
+        replace,
+        job_owner=from_peer,
+        job_worker=to_peer,
+    )
     if not sent.get("ok"):
         return sent
     message_id = sent["message"]["id"]
+    job_id = sent["job"]["id"]
+    started = store().start_job(job_id)
+    if not started.get("ok"):
+        return started
     prompt = (
         f"[dsh-bridge] message {message_id} from {from_peer} via the MCP "
         f"mailbox.\n{body}\n\nReply with your final answer only."
@@ -175,25 +187,60 @@ def bridge_ask(
         prompt, session_id=target["session_id"], timeout=timeout
     )
     if not result.ok:
+        status = (
+            "timed_out" if result.error_code == "timeout" else "failed"
+        )
+        failed = store().fail_job(
+            job_id,
+            status,
+            result.error_code or "executor_error",
+            result.error,
+        )
         return {
             "ok": False,
             "error": result.error,
+            "error_code": result.error_code or "executor_error",
             "stderr": result.stderr,
             "message_id": message_id,
-            "queued": True,
+            "job_id": job_id,
+            "job": failed.get("job"),
+            "queued": False,
             "duration_s": result.duration_s,
         }
     reply_text = result.text.strip() or "(no text in final)"
-    reply = store().reply(to_peer, message_id, reply_text)
+    result_id = None
+    reply_body = reply_text
+    if len(reply_text) > MAX_BODY:
+        result_id = store().save_result(reply_text)
+        marker = f"\n\n[truncated; result_id={result_id}]"
+        reply_body = reply_text[: MAX_BODY - len(marker)] + marker
+    reply = store().finish_job(job_id, reply_body, result_id)
+    if not reply.get("ok"):
+        return reply
     return {
         "ok": True,
         "message_id": message_id,
+        "job_id": job_id,
+        "job": reply.get("job"),
         "reply": reply_text,
         "reply_message": reply.get("message"),
+        "result_id": result_id,
         "session_id": result.session_id,
         "usage": result.usage,
         "duration_s": result.duration_s,
     }
+
+
+@mcp.tool()
+def bridge_jobs(limit: int = 20) -> Any:
+    """List recent headless jobs and their terminal/unknown status."""
+    return {"ok": True, "jobs": _call(store().jobs, limit)}
+
+
+@mcp.tool()
+def bridge_result(result_id: str) -> Any:
+    """Fetch the full text behind a truncated bridge_ask result."""
+    return _call(store().get_result, result_id)
 
 
 def main() -> None:

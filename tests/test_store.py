@@ -51,6 +51,92 @@ class BridgeStoreTest(unittest.TestCase):
             self.store.inbox("beta", include_acked=True)[0]["status"], "acked"
         )
 
+    def test_job_lifecycle_and_idempotent_finish(self) -> None:
+        sent = self.store.send(
+            "alpha",
+            "beta",
+            "run this",
+            job_owner="alpha",
+            job_worker="beta",
+        )
+        job_id = sent["job"]["id"]
+        self.assertEqual(sent["job"]["status"], "queued")
+        started = self.store.start_job(job_id)
+        self.assertTrue(started["ok"])
+        self.assertEqual(started["job"]["status"], "running")
+        finished = self.store.finish_job(job_id, "done")
+        self.assertTrue(finished["ok"])
+        self.assertEqual(finished["job"]["status"], "succeeded")
+        self.assertEqual(finished["message"]["body"], "done")
+        again = self.store.finish_job(job_id, "different")
+        self.assertTrue(again["idempotent"])
+        self.assertEqual(again["message"]["id"], finished["message"]["id"])
+
+    def test_replace_refused_while_running(self) -> None:
+        sent = self.store.send(
+            "alpha",
+            "beta",
+            "run this",
+            job_owner="alpha",
+            job_worker="beta",
+        )
+        job_id = sent["job"]["id"]
+        self.store.start_job(job_id)
+        replaced = self.store.send(
+            "alpha", "beta", "new task", replace=True
+        )
+        self.assertFalse(replaced["ok"])
+        self.assertEqual(replaced["error"], "job_running")
+        self.assertEqual(replaced["job"]["status"], "running")
+
+    def test_recover_running_job_as_unknown(self) -> None:
+        sent = self.store.send(
+            "alpha",
+            "beta",
+            "run this",
+            job_owner="alpha",
+            job_worker="beta",
+        )
+        self.store.start_job(sent["job"]["id"])
+        second = BridgeStore(self.store.path)
+        try:
+            self.assertEqual(second.recovered_jobs, 1)
+            self.assertEqual(second.jobs()[0]["status"], "unknown")
+            self.assertEqual(
+                second.jobs()[0]["error_code"], "interrupted"
+            )
+        finally:
+            second.close()
+
+    def test_long_result_is_retrievable(self) -> None:
+        sent = self.store.send(
+            "alpha",
+            "beta",
+            "run this",
+            job_owner="alpha",
+            job_worker="beta",
+        )
+        job_id = sent["job"]["id"]
+        self.store.start_job(job_id)
+        long_text = "x" * 9000
+        result_id = self.store.save_result(long_text)
+        finished = self.store.finish_job(job_id, "short", result_id)
+        self.assertTrue(finished["ok"])
+        self.assertEqual(finished["job"]["result_id"], result_id)
+        self.assertEqual(self.store.get_result(result_id)["body"], long_text)
+
+    def test_reply_idempotent(self) -> None:
+        sent = self.store.send("alpha", "beta", "please review")
+        msg_id = sent["message"]["id"]
+        first = self.store.reply("beta", msg_id, "one")
+        second = self.store.reply("beta", msg_id, "two")
+        self.assertEqual(first["message"]["id"], second["message"]["id"])
+        self.assertTrue(second["idempotent"])
+        replies = [
+            m for m in self.store.inbox("alpha") if m["reply_to"] == msg_id
+        ]
+        self.assertEqual(len(replies), 1)
+
     def test_unknown_peer(self) -> None:
         with self.assertRaises(BridgeError):
             self.store.send("alpha", "nobody", "hi")
@@ -58,4 +144,3 @@ class BridgeStoreTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

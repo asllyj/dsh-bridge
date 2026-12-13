@@ -38,6 +38,27 @@ CREATE INDEX IF NOT EXISTS idx_messages_inbox
   ON messages(to_peer, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_open
   ON messages(from_peer, to_peer, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_reply_unique
+  ON messages(reply_to) WHERE reply_to IS NOT NULL;
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY,
+  message_id TEXT NOT NULL UNIQUE,
+  owner TEXT NOT NULL,
+  worker TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  error_code TEXT,
+  error_detail TEXT,
+  result_id TEXT,
+  reply_message_id TEXT,
+  created_at REAL NOT NULL,
+  started_at REAL,
+  finished_at REAL
+);
+CREATE TABLE IF NOT EXISTS results (
+  id TEXT PRIMARY KEY,
+  body TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
 """
 
 
@@ -66,6 +87,23 @@ class BridgeStore:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA busy_timeout=10000")
         self._db.commit()
+        self.recovered_jobs = self._recover_jobs()
+
+    def _recover_jobs(self) -> int:
+        """A restarted sidecar cannot prove a non-terminal job's outcome."""
+        now = self._now()
+        cur = self._db.execute(
+            """
+            UPDATE jobs
+            SET status='unknown', error_code='interrupted',
+                error_detail='sidecar restarted before a terminal state',
+                finished_at=?
+            WHERE status IN ('queued','running')
+            """,
+            (now,),
+        )
+        self._db.commit()
+        return cur.rowcount
 
     def close(self) -> None:
         self._db.close()
@@ -170,6 +208,8 @@ class BridgeStore:
         to_peer: str,
         body: str,
         replace: bool = False,
+        job_owner: str | None = None,
+        job_worker: str | None = None,
     ) -> dict[str, Any]:
         self._peer(from_peer)
         self._peer(to_peer)
@@ -180,9 +220,16 @@ class BridgeStore:
             raise BridgeError(f"body too long (max {MAX_BODY})")
         if from_peer == to_peer:
             raise BridgeError("cannot send to self")
+        if bool(job_owner) != bool(job_worker):
+            raise BridgeError("job_owner and job_worker must be provided together")
+        if job_owner is not None and (
+            job_owner != from_peer or job_worker != to_peer
+        ):
+            raise BridgeError("job owner/worker must match sender/recipient")
 
         old = self._open_message(from_peer, to_peer)
         new_id = uuid.uuid4().hex[:12]
+        job_id: str | None = None
         now = self._now()
         if old and not replace:
             return {
@@ -195,6 +242,15 @@ class BridgeStore:
                 ),
             }
         if old:
+            job = self._job_for_message(old["id"])
+            if job and job["status"] in ("queued", "running"):
+                return {
+                    "ok": False,
+                    "error": "job_running",
+                    "job": self._job_dict(job),
+                    "pending": self._msg_dict(old),
+                    "hint": "wait for the job to finish or cancel it",
+                }
             self._db.execute(
                 "UPDATE messages SET status='superseded', superseded_by=? "
                 "WHERE id=?",
@@ -208,12 +264,205 @@ class BridgeStore:
             """,
             (new_id, from_peer, to_peer, body, None, now),
         )
+        if job_owner is not None:
+            job_id = "job_" + uuid.uuid4().hex[:12]
+            self._db.execute(
+                """
+                INSERT INTO jobs(id, message_id, owner, worker, status,
+                                 created_at)
+                VALUES(?,?,?,?, 'queued', ?)
+                """,
+                (job_id, new_id, job_owner, job_worker, now),
+            )
         self._touch(from_peer)
         self._db.commit()
         row = self._db.execute(
             "SELECT * FROM messages WHERE id=?", (new_id,)
         ).fetchone()
-        return {"ok": True, "message": self._msg_dict(row)}
+        result: dict[str, Any] = {"ok": True, "message": self._msg_dict(row)}
+        if job_id:
+            result["job"] = self._job_dict(self._job(job_id))
+        return result
+
+    def _job(self, job_id: str) -> sqlite3.Row:
+        row = self._db.execute(
+            "SELECT * FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()
+        if not row:
+            raise BridgeError(f"unknown job: {job_id}")
+        return row
+
+    def _job_for_message(self, message_id: str) -> sqlite3.Row | None:
+        return self._db.execute(
+            "SELECT * FROM jobs WHERE message_id=?", (message_id,)
+        ).fetchone()
+
+    def _job_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "message_id": row["message_id"],
+            "owner": row["owner"],
+            "worker": row["worker"],
+            "status": row["status"],
+            "error_code": row["error_code"],
+            "error_detail": row["error_detail"],
+            "result_id": row["result_id"],
+            "reply_message_id": row["reply_message_id"],
+            "created_at": _iso(row["created_at"]),
+            "started_at": _iso(row["started_at"]),
+            "finished_at": _iso(row["finished_at"]),
+        }
+
+    def start_job(self, job_id: str) -> dict[str, Any]:
+        row = self._job(job_id)
+        if row["status"] != "queued":
+            return {
+                "ok": False,
+                "error": "job_not_queued",
+                "job": self._job_dict(row),
+            }
+        self._db.execute(
+            "UPDATE jobs SET status='running', started_at=? "
+            "WHERE id=? AND status='queued'",
+            (self._now(), job_id),
+        )
+        self._db.commit()
+        return {"ok": True, "job": self._job_dict(self._job(job_id))}
+
+    def finish_job(
+        self,
+        job_id: str,
+        reply_body: str,
+        result_id: str | None = None,
+    ) -> dict[str, Any]:
+        job = self._job(job_id)
+        if job["status"] == "succeeded":
+            existing = self._db.execute(
+                "SELECT * FROM messages WHERE reply_to=?",
+                (job["message_id"],),
+            ).fetchone()
+            return {
+                "ok": True,
+                "idempotent": True,
+                "job": self._job_dict(job),
+                "message": self._msg_dict(existing) if existing else None,
+            }
+        if job["status"] not in ("queued", "running"):
+            return {
+                "ok": False,
+                "error": "job_not_executable",
+                "job": self._job_dict(job),
+            }
+        body = reply_body.strip()
+        if not body:
+            raise BridgeError("reply body is empty")
+        if len(body) > MAX_BODY:
+            raise BridgeError(f"reply body too long (max {MAX_BODY})")
+        new_id = uuid.uuid4().hex[:12]
+        now = self._now()
+        try:
+            with self._db:
+                self._db.execute(
+                    """
+                    INSERT INTO messages(id, from_peer, to_peer, body,
+                                         reply_to, status, created_at)
+                    VALUES(?,?,?,?,?, 'pending', ?)
+                    """,
+                    (
+                        new_id,
+                        job["worker"],
+                        job["owner"],
+                        body,
+                        job["message_id"],
+                        now,
+                    ),
+                )
+                self._db.execute(
+                    "UPDATE messages SET status='acked', acked_at=? "
+                    "WHERE id=?",
+                    (now, job["message_id"]),
+                )
+                self._db.execute(
+                    """
+                    UPDATE jobs
+                    SET status='succeeded', finished_at=?, reply_message_id=?,
+                        result_id=?
+                    WHERE id=?
+                    """,
+                    (now, new_id, result_id, job_id),
+                )
+        except sqlite3.IntegrityError:
+            existing = self._db.execute(
+                "SELECT * FROM messages WHERE reply_to=?",
+                (job["message_id"],),
+            ).fetchone()
+            return {
+                "ok": True,
+                "idempotent": True,
+                "job": self._job_dict(self._job(job_id)),
+                "message": self._msg_dict(existing) if existing else None,
+            }
+        self._touch(job["worker"])
+        self._db.commit()
+        new_row = self._db.execute(
+            "SELECT * FROM messages WHERE id=?", (new_id,)
+        ).fetchone()
+        return {
+            "ok": True,
+            "job": self._job_dict(self._job(job_id)),
+            "message": self._msg_dict(new_row),
+        }
+
+    def fail_job(
+        self,
+        job_id: str,
+        status: str,
+        error_code: str,
+        error_detail: str = "",
+    ) -> dict[str, Any]:
+        if status not in ("failed", "timed_out", "unknown"):
+            raise BridgeError("invalid job failure status")
+        job = self._job(job_id)
+        if job["status"] in ("succeeded", "failed", "timed_out", "unknown"):
+            return {"ok": True, "job": self._job_dict(job)}
+        self._db.execute(
+            """
+            UPDATE jobs
+            SET status=?, error_code=?, error_detail=?, finished_at=?
+            WHERE id=?
+            """,
+            (status, error_code, error_detail[-2000:], self._now(), job_id),
+        )
+        self._db.commit()
+        return {"ok": True, "job": self._job_dict(self._job(job_id))}
+
+    def jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 100))
+        rows = self._db.execute(
+            "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [self._job_dict(r) for r in rows]
+
+    def save_result(self, body: str) -> str:
+        result_id = "res_" + uuid.uuid4().hex[:12]
+        self._db.execute(
+            "INSERT INTO results(id, body, created_at) VALUES(?,?,?)",
+            (result_id, body, self._now()),
+        )
+        self._db.commit()
+        return result_id
+
+    def get_result(self, result_id: str) -> dict[str, Any]:
+        row = self._db.execute(
+            "SELECT * FROM results WHERE id=?", (result_id,)
+        ).fetchone()
+        if not row:
+            raise BridgeError(f"unknown result: {result_id}")
+        return {
+            "id": row["id"],
+            "body": row["body"],
+            "created_at": _iso(row["created_at"]),
+        }
 
     def inbox(
         self, peer: str, include_acked: bool = False
@@ -269,6 +518,24 @@ class BridgeStore:
             raise BridgeError("unknown message")
         if row["to_peer"] != peer:
             raise BridgeError("only the recipient can reply")
+        existing = self._db.execute(
+            "SELECT * FROM messages WHERE reply_to=? ORDER BY created_at LIMIT 1",
+            (message_id,),
+        ).fetchone()
+        now = self._now()
+        if existing:
+            self._db.execute(
+                "UPDATE messages SET status='acked', acked_at=COALESCE(acked_at, ?) "
+                "WHERE id=?",
+                (now, message_id),
+            )
+            self._touch(peer)
+            self._db.commit()
+            return {
+                "ok": True,
+                "idempotent": True,
+                "message": self._msg_dict(existing),
+            }
         body = body.strip()
         if not body:
             raise BridgeError("body is empty")
@@ -276,19 +543,30 @@ class BridgeStore:
             raise BridgeError(f"body too long (max {MAX_BODY})")
 
         new_id = uuid.uuid4().hex[:12]
-        now = self._now()
-        self._db.execute(
-            """
-            INSERT INTO messages(id, from_peer, to_peer, body, reply_to,
-                                 status, created_at)
-            VALUES(?,?,?,?,?, 'pending', ?)
-            """,
-            (new_id, peer, row["from_peer"], body, message_id, now),
-        )
-        self._db.execute(
-            "UPDATE messages SET status='acked', acked_at=? WHERE id=?",
-            (now, message_id),
-        )
+        try:
+            with self._db:
+                self._db.execute(
+                    """
+                    INSERT INTO messages(id, from_peer, to_peer, body,
+                                         reply_to, status, created_at)
+                    VALUES(?,?,?,?,?, 'pending', ?)
+                    """,
+                    (new_id, peer, row["from_peer"], body, message_id, now),
+                )
+                self._db.execute(
+                    "UPDATE messages SET status='acked', acked_at=? WHERE id=?",
+                    (now, message_id),
+                )
+        except sqlite3.IntegrityError:
+            existing = self._db.execute(
+                "SELECT * FROM messages WHERE reply_to=?",
+                (message_id,),
+            ).fetchone()
+            return {
+                "ok": True,
+                "idempotent": True,
+                "message": self._msg_dict(existing) if existing else None,
+            }
         self._touch(peer)
         self._db.commit()
         new_row = self._db.execute(
@@ -303,8 +581,16 @@ class BridgeStore:
                 "SELECT status, COUNT(*) AS n FROM messages GROUP BY status"
             )
         }
+        job_counts = {
+            row["status"]: row["n"]
+            for row in self._db.execute(
+                "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
+            )
+        }
         return {
             "db": str(self.path),
             "peers": len(self.peers()),
             "messages": counts,
+            "jobs": job_counts,
+            "recovered_jobs": self.recovered_jobs,
         }
