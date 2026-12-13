@@ -1,0 +1,12 @@
+# Enable the stored DeepSeek account in the headless profile.
+# Use with: DSH_BRIDGE_PATCH=/path/to/headless-account.yml
+- id: credentials
+  disabled: false
+- id: authorization
+  disabled: false
+- id: deepseek-account
+  disabled: false
+- id: agent-default-model
+  config:
+    provider: deepseek-account
+    model: deepseek-flash

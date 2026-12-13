@@ -4,9 +4,11 @@ A small, local **MCP mailbox** that gives DeepSeek Harness sessions names and
 inboxes, so other agents can address them like peers instead of guessing at
 terminals or screens.
 
-> Status: **M1 — pull-based mailbox**. It stores and delivers messages over
-> MCP. Push delivery into an idle DSH session (headless `ask`) is planned for
-> M2.
+> Status: **M2 — mailbox + headless push**. `bridge_ask` delivers into a DSH
+> session with `dsh --profile headless --session-id` and returns the final
+> answer. The push needs a working headless DSH; if DSH's MCP sandbox blocks
+> the child from writing `~/.dsh`, run the bridge outside DSH or use the
+> mailbox.
 
 ## Why
 
@@ -53,6 +55,13 @@ python -m venv .venv
 The database defaults to `~/.dsh/bridge/bridge.db`. Override it with
 `DSH_BRIDGE_DB`.
 
+Headless push uses these environment variables:
+
+- `DSH_BRIDGE_DSH` — path to `dsh` / `dsh.cmd` (default: resolve from `PATH`);
+- `DSH_BRIDGE_PROFILE` — DSH profile for headless runs (default: `headless`);
+- `DSH_BRIDGE_PATCH` — patch overlay for headless. Use
+  `config/headless-account.yml` to enable the stored DeepSeek account.
+
 ## DSH integration
 
 Add a server row to the DSH profile patch:
@@ -67,12 +76,17 @@ Add a server row to the DSH profile patch:
         command: 'C:/path/to/dsh-bridge/.venv/Scripts/dsh-bridge.exe'
         env:
           DSH_BRIDGE_DB: 'C:/path/to/dsh-bridge/data/bridge.db'
+          DSH_BRIDGE_DSH: 'C:/path/to/dsh.cmd'
+          DSH_BRIDGE_PATCH: 'C:/path/to/dsh-bridge/config/headless-account.yml'
         startupTimeoutMs: 30000
         toolLoading: on-demand
 ```
 
 DSH runs MCP servers in a sandbox that may make `~/.dsh` read-only. Point
 `DSH_BRIDGE_DB` at a writable workspace path; the bridge creates the file.
+The same sandbox may prevent the headless child from writing sessions, so
+`bridge_ask` can work only when the bridge runs outside DSH's MCP sandbox;
+inside DSH, use the mailbox (`send` / `inbox` / `reply`).
 
 Copy `skill/SKILL.md` to `~/.agents/skills/dsh-bridge/SKILL.md` so DSH agents
 know when and how to use the mailbox.
@@ -95,6 +109,17 @@ bridge_inbox(peer="api-auth")
 bridge_ack(peer="api-auth", message_id="<id>")
 ```
 
+### Push into a DSH session
+
+```text
+# create a headless worker and remember its session id
+bridge_spawn(name="worker", charter="Review worker", prompt="Reply with READY.")
+
+# push a message into that session and get the final answer
+bridge_ask(from_peer="api-auth", to_peer="worker",
+           body="Review the diff and reply with PASS or FAIL.")
+```
+
 ## Protocol
 
 - `bridge_register(name, charter, doing, kind, session_id)`
@@ -103,6 +128,8 @@ bridge_ack(peer="api-auth", message_id="<id>")
 - `bridge_inbox(peer, include_acked=false)`
 - `bridge_ack(peer, message_id)`
 - `bridge_reply(peer, message_id, body)`
+- `bridge_spawn(name, charter, doing, prompt, timeout)`
+- `bridge_ask(from_peer, to_peer, body, timeout, replace=false)`
 - `bridge_status()`
 
 One pending message per sender/peer. `bridge_send` returns `pending_exists`
@@ -119,16 +146,17 @@ with the old message; `replace=true` supersedes it. Reading marks messages
 
 ## Roadmap
 
-- M2: headless push — `bridge_ask` delivers into an idle DSH session via
+- M2 (done): headless push — `bridge_ask` delivers into a DSH session via
   `dsh --profile headless --session-id` and returns the final answer.
-- M2: queue/retry and a delivery worker.
+- M3: queue/retry and a delivery worker for busy sessions.
 - M3: optional DSH plugin packaging and a small web inspector.
 
 ## 中文
 
 dsh-bridge 是一个本地 MCP 信箱：给 DSH 会话一个名字、职责和收件箱，让任何
-支持 MCP 的 agent 都能按名字找到它、给它留言。M1 是拉取式信箱；M2 再加
-headless 推送。它不做屏幕注入，也不替代 huddle。
+支持 MCP 的 agent 都能按名字找到它、给它留言。M2 还支持用 headless 把消息
+推进 DSH 会话并取回最终回答；如果 DSH 的 MCP 沙箱挡住宿主写入，走信箱模式。
+它不做屏幕注入，也不替代 huddle。
 
 ## License
 

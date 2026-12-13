@@ -4,7 +4,8 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .store import BridgeError, BridgeStore
+from .headless import run_headless
+from .store import NAME_RE, BridgeError, BridgeStore
 
 mcp = FastMCP("dsh-bridge")
 _store: BridgeStore | None = None
@@ -88,10 +89,116 @@ def bridge_status() -> Any:
     return _call(store().status)
 
 
+@mcp.tool()
+def bridge_spawn(
+    name: str,
+    charter: str = "",
+    doing: str = "spawned worker",
+    prompt: str = "Reply with READY.",
+    timeout: int = 180,
+) -> Any:
+    """Spawn a new headless DSH session and register it as a peer.
+
+    The bridge runs `dsh --profile headless` with the configured patch and
+    records the returned session id, so later bridge_ask calls can continue
+    that session. Requires a working headless DSH (see DSH_BRIDGE_DSH and
+    DSH_BRIDGE_PATCH).
+    """
+    if not NAME_RE.match(name):
+        return {
+            "ok": False,
+            "error": "name must match ^[a-z][a-z0-9_-]{1,31}$",
+        }
+    timeout = max(5, min(int(timeout), 600))
+    result = run_headless(prompt, timeout=timeout)
+    if not result.ok:
+        return {
+            "ok": False,
+            "error": result.error,
+            "stderr": result.stderr,
+            "duration_s": result.duration_s,
+        }
+    try:
+        peer = store().register(
+            name, charter, doing, "dsh", result.session_id
+        )
+    except BridgeError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {
+        "ok": True,
+        "peer": peer,
+        "reply": result.text,
+        "session_id": result.session_id,
+        "usage": result.usage,
+        "duration_s": result.duration_s,
+    }
+
+
+@mcp.tool()
+def bridge_ask(
+    from_peer: str,
+    to_peer: str,
+    body: str,
+    timeout: int = 180,
+    replace: bool = False,
+) -> Any:
+    """Send a message and push it into the target DSH session.
+
+    The target must be a peer registered with a DSH session_id (use
+    bridge_spawn or bridge_register with session_id). The bridge runs
+    `dsh --profile headless --session-id`, waits for the final answer, stores
+    it as a reply, and returns it. If the target is busy or headless fails,
+    the message stays pending and the error is returned.
+    """
+    peers = {p["name"]: p for p in store().peers()}
+    target = peers.get(to_peer)
+    if not target:
+        return {"ok": False, "error": f"unknown peer: {to_peer}"}
+    if not target.get("session_id"):
+        return {
+            "ok": False,
+            "error": (
+                f"peer {to_peer} has no session_id; use bridge_spawn or "
+                "bridge_register with session_id"
+            ),
+        }
+    timeout = max(5, min(int(timeout), 600))
+    sent = store().send(from_peer, to_peer, body, replace)
+    if not sent.get("ok"):
+        return sent
+    message_id = sent["message"]["id"]
+    prompt = (
+        f"[dsh-bridge] message {message_id} from {from_peer} via the MCP "
+        f"mailbox.\n{body}\n\nReply with your final answer only."
+    )
+    result = run_headless(
+        prompt, session_id=target["session_id"], timeout=timeout
+    )
+    if not result.ok:
+        return {
+            "ok": False,
+            "error": result.error,
+            "stderr": result.stderr,
+            "message_id": message_id,
+            "queued": True,
+            "duration_s": result.duration_s,
+        }
+    reply_text = result.text.strip() or "(no text in final)"
+    reply = store().reply(to_peer, message_id, reply_text)
+    return {
+        "ok": True,
+        "message_id": message_id,
+        "reply": reply_text,
+        "reply_message": reply.get("message"),
+        "session_id": result.session_id,
+        "usage": result.usage,
+        "duration_s": result.duration_s,
+    }
+
+
 def main() -> None:
     mcp.run()
 
 
 if __name__ == "__main__":
     main()
-

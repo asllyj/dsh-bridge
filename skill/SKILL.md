@@ -61,6 +61,22 @@ bridge_ack(peer="infra-db", message_id="q-ab13")
 
 Reading an inbox marks messages delivered. Ack them when handled.
 
+## Spawn and ask (headless push)
+
+If the bridge can run `dsh --profile headless`, you can create a worker and
+push a message into its session:
+
+```text
+bridge_spawn(name="worker", charter="Review worker", prompt="Reply with READY.")
+bridge_ask(from_peer="api-auth", to_peer="worker",
+           body="Review the diff and reply with PASS or FAIL.")
+```
+
+`bridge_ask` waits for the worker's final answer and stores it as a reply.
+If it returns a headless or sandbox error, the message stays pending; use the
+target's `bridge_inbox` when it runs, or retry after the bridge is moved
+outside DSH's MCP sandbox.
+
 ## Rules
 
 - Do not send secrets, tokens, passwords or private keys through the bridge.
@@ -69,4 +85,3 @@ Reading an inbox marks messages delivered. Ack them when handled.
 - Keep bodies short and factual. Include the exact command or result when it
   matters.
 - If you are not the right peer, say so and name the peer that should handle it.
-

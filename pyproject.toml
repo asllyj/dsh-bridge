@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dsh-bridge"
-version = "0.1.0"
+version = "0.2.0"
 description = "A small MCP mailbox that makes DeepSeek Harness sessions addressable peers."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,4 +17,3 @@ dsh-bridge = "dsh_bridge.server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
