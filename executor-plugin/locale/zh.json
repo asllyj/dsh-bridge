@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH Bridge 执行器",
+    "description": "让 dsh-bridge 的 ask 通过 DSH 原生 Agent 执行并返回最终回答。"
+  }
+}

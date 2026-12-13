@@ -4,11 +4,11 @@ A small, local **MCP mailbox** that gives DeepSeek Harness sessions names and
 inboxes, so other agents can address them like peers instead of guessing at
 terminals or screens.
 
-> Status: **M2.2 — mailbox + headless push + Streamable HTTP**. The bridge can
-> run over stdio or Streamable HTTP; DSH connects to the latter at
-> `http://127.0.0.1:7801/mcp`. Phase A found that an external sidecar still
-> cannot spawn `dsh` headless on this install (profile write EPERM), so the
-> mailbox is the reliable path until a DSH-native executor lands.
+> Status: **v0.3.0-alpha.1 — native DSH executor**. The bridge can use a DSH
+> Host plugin (`executor-plugin/`) for `bridge_spawn` / `bridge_ask`; the
+> plugin runs the ask through `ctx.agents` inside DSH, so it avoids the
+> external `dsh` profile-write blocker. The stdio mailbox and HTTP transport
+> remain. The full alpha still needs async jobs and fixed workers.
 
 ## Why
 
@@ -86,6 +86,22 @@ DSH's MCP client supports `stdio` and `streamable-http`; no shim is needed.
 The server binds loopback only by default. A local token/Origin policy is
 planned before this is treated as a long-running service.
 
+### DSH-native executor
+
+Install `executor-plugin/` with DSH's Plugin Manager, then point the bridge at
+it:
+
+```bash
+DSH_BRIDGE_EXECUTOR_URL=http://127.0.0.1:7802
+```
+
+The plugin listens on loopback and runs each ask through `ctx.agents`:
+`agent.followup()` plus `agent.whenIdle()`, reading the last assistant message
+after the request. `bridge_spawn` creates a session; `bridge_ask` continues it.
+This is the reliable push path on a DSH install where an external sidecar
+cannot write `~/.dsh`. If the variable is unset, the bridge falls back to the
+headless `dsh` path.
+
 ## DSH integration
 
 Add a server row to the DSH profile patch:
@@ -102,6 +118,7 @@ Add a server row to the DSH profile patch:
           DSH_BRIDGE_DB: 'C:/path/to/dsh-bridge/data/bridge.db'
           DSH_BRIDGE_DSH: 'C:/path/to/dsh.cmd'
           DSH_BRIDGE_PATCH: 'C:/path/to/dsh-bridge/config/headless-account.yml'
+          DSH_BRIDGE_EXECUTOR_URL: 'http://127.0.0.1:7802'
         startupTimeoutMs: 30000
         toolLoading: on-demand
 ```
@@ -192,20 +209,19 @@ full text is stored and the reply carries a `result_id` for `bridge_result`.
 
 ## Roadmap
 
-- M2.2 (done): Streamable HTTP transport; Phase A verified DSH connects and
-  calls tools over it.
-- v0.3.0-alpha: DSH-native executor (plugin or host session API), authorized
-  fixed workers, async `ask_start` / `ask_result` / `ask_cancel`, crash
-  recovery.
+- v0.3.0-alpha.1 (done): DSH-native executor plugin; sync `bridge_spawn` /
+  `bridge_ask` verified through `ctx.agents`.
+- v0.3.0-alpha.2: fixed workers, async `ask_start` / `ask_result` /
+  `ask_cancel`, queue and crash recovery.
 - v0.3.0: DSH integration, lifecycle, Windows acceptance.
 
 ## 中文
 
 dsh-bridge 是一个本地 MCP 信箱：给 DSH 会话一个名字、职责和收件箱，让任何
-支持 MCP 的 agent 都能按名字找到它、给它留言。M2.2 支持 stdio 和 Streamable
-HTTP 两种传输，DSH 可直接连 `http://127.0.0.1:7801/mcp`。Phase A 发现外部
-sidecar 仍不能在本机 spawn headless（profile 写入 EPERM），所以 headless
-推送要等 DSH 原生执行器；信箱模式不受影响。它不做屏幕注入，也不替代 huddle。
+支持 MCP 的 agent 都能按名字找到它、给它留言。v0.3.0-alpha.1 加了 DSH 原生
+执行器插件：`bridge_spawn` / `bridge_ask` 通过 `ctx.agents` 在 DSH 宿主内运行，
+不再受外部 sidecar 的 profile 写入限制。stdio / Streamable HTTP 传输都保留；
+下一版补异步 job 和固定 worker。它不做屏幕注入，也不替代 huddle。
 
 ## License
 

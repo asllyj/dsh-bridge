@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH Bridge Executor",
+    "description": "Runs dsh-bridge asks through a DSH-native agent and returns the final answer."
+  }
+}

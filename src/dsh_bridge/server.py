@@ -5,6 +5,7 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
+from .executor import executor_url, run_executor
 from .headless import run_headless
 from .store import MAX_BODY, NAME_RE, BridgeError, BridgeStore
 
@@ -114,7 +115,10 @@ def bridge_spawn(
             "error": "name must match ^[a-z][a-z0-9_-]{1,31}$",
         }
     timeout = max(5, min(int(timeout), 600))
-    result = run_headless(prompt, timeout=timeout)
+    if executor_url():
+        result = run_executor(prompt, timeout=timeout)
+    else:
+        result = run_headless(prompt, timeout=timeout)
     if not result.ok:
         return {
             "ok": False,
@@ -187,9 +191,14 @@ def bridge_ask(
         f"[dsh-bridge] message {message_id} from {from_peer} via the MCP "
         f"mailbox.\n{body}\n\nReply with your final answer only."
     )
-    result = run_headless(
-        prompt, session_id=target["session_id"], timeout=timeout
-    )
+    if executor_url():
+        result = run_executor(
+            prompt, session_id=target["session_id"], timeout=timeout
+        )
+    else:
+        result = run_headless(
+            prompt, session_id=target["session_id"], timeout=timeout
+        )
     if not result.ok:
         status = (
             "timed_out" if result.error_code == "timeout" else "failed"

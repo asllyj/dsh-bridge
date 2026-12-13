@@ -1,0 +1,8 @@
+- insert:
+    - id: dsh-bridge-executor
+      name: 'dsh-bridge-executor'
+      config:
+        host: 127.0.0.1
+        port: 7802
+        cwd: 'D:/DeepSeek'
+        token: ''
